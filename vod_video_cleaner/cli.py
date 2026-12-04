@@ -15,7 +15,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vod-video-cleaner",
         description=(
-            "基于火山引擎视频点播（VOD）云端工作流，自动完成视频字幕智能擦除"
+            "基于火山引擎视频点播（VOD）云端能力，自动完成视频字幕智能擦除"
             "与音频人声分离（去背景音乐/降噪），支持单视频与目录批量处理。"
         ),
     )
@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keep-remote",
         action="store_true",
-        help="保留上传到 VOD 的临时原视频（默认在下载成品后自动删除以节省存储费用）。",
+        help="保留上传到 VOD 的临时原视频与中间产物（默认在任务结束后自动删除以节省存储费用）。",
     )
     parser.add_argument(
         "--report",
@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         print("=== Volcengine VOD Dry-Run 校验结果 ===")
         print(f"Region:      {check.region}")
         print(f"SpaceName:   {check.space_name or '(未设置)'}")
-        print(f"TemplateId:  {check.workflow_template_id or '(未设置，将自动编排)'}")
+        print(f"TemplateId:  {check.workflow_template_id or '(未设置，将使用 StartExecution 默认管线)'}")
         for msg in check.messages:
             print(f"- {msg}")
         return 0 if check.ok else 1
@@ -98,15 +98,17 @@ def main(argv: list[str] | None = None) -> int:
         if r.status == "success":
             print(
                 f"[OK]   {r.source}\n"
-                f"       Vid={r.vid} | RunId={r.run_id} | 耗时={r.elapsed_seconds}s | "
-                f"已清理原视频={r.cleaned_remote}\n"
+                f"       SourceVid={r.vid} | OutputVid={r.output_vid} | RunId={r.run_id} | "
+                f"字幕框数={r.erase_area_count} | 耗时={r.elapsed_seconds}s | "
+                f"已清理临时媒资={r.cleaned_remote}\n"
                 f"       输出={r.output_path}"
             )
         else:
             failed += 1
             print(
                 f"[FAIL] {r.source}\n"
-                f"       Vid={r.vid} | RunId={r.run_id} | 耗时={r.elapsed_seconds}s\n"
+                f"       SourceVid={r.vid} | RunId={r.run_id} | 耗时={r.elapsed_seconds}s | "
+                f"已清理临时媒资={r.cleaned_remote}\n"
                 f"       错误={r.error}"
             )
 

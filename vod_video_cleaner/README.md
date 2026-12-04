@@ -1,10 +1,15 @@
 # Volcengine VOD 视频字幕智能擦除 + 人声分离 CLI
 
-基于火山引擎视频点播（VOD）云端工作流，无需本地 GPU，一条命令完成：
-1. 上传本地视频或拉取公网视频 URL 到 VOD 空间
-2. 触发 VOD 统一工作流：**视频自动检测并智能擦除字幕 + 音频人声分离（去除背景音乐与杂音）**
-3. 轮询任务进度并自动下载成品视频到本地
-4. 默认自动清理 VOD 云端临时上传的原视频（节省存储费用），并输出处理报告（支持 JSON 导出）
+基于火山引擎视频点播（VOD）云端能力，无需本地 GPU，一条命令完成：
+1. 上传本地视频（`upload_media`）或拉取公网视频 URL（form POST `UploadMediaByUrl`）到 VOD 空间
+2. 执行视频字幕擦除与纯人声保留：
+   - **已配置 `VOD_WORKFLOW_TEMPLATE_ID`**：调用 `GET StartWorkflow` 触发你的自定义 VOD 工作流模板，轮询 `GetWorkflowExecution` / `GetWorkflowExecutionResult`
+   - **未配置模板（默认云端管线）**：自动注册 VOD `2025-01-01` `StartExecution` / `GetExecution` 接口并按官方协议执行三步云端处理：
+     1. `StartExecution` (`Erase`, `Mode=Auto`, `Auto.Type=Subtitle`, `NewVid=true`, `WithEraseInfo=true`) 自动检测字幕框并无损擦除
+     2. `StartExecution` (`AudioExtract`, `Voice=true`) AI 分离人声与背景音乐/杂音
+     3. `AsyncVCreativeTask` (`WorkflowId=loki://167984726`, `is_audio_reserve=false`) 云端将去字幕视频与纯人声音轨合成成品视频
+3. 轮询任务进度并通过 `GetPlayInfo` 下载成品视频到本地（批量处理保留相对子目录并对同名冲突自动去重，绝不覆盖）
+4. 无论成功还是中途失败，默认在 `finally` 中自动清理 VOD 云端临时上传的原视频与中间产物（传 `--keep-remote` 可保留）
 
 ## 安装依赖
 
@@ -27,7 +32,7 @@ cp .env.example .env
 
 可选项：
 - `VOD_REGION`：区域（默认 `cn-north-1`）
-- `VOD_WORKFLOW_TEMPLATE_ID`：已在 VOD 控制台配置好的「去字幕 + 人声分离」工作流模板 ID；留空时将通过 `StartExecution` 自动编排。
+- `VOD_WORKFLOW_TEMPLATE_ID`：已在 VOD 控制台配置好的工作流模板 ID；留空时使用上述默认三步云端管线。
 
 ## 使用方法
 
@@ -44,7 +49,7 @@ python3 -m vod_video_cleaner ./demo.mp4 -o ./output --report ./output/report.jso
 python3 -m vod_video_cleaner https://example.com/demo.mp4 -o ./output
 ```
 
-### 3. 批量处理整个目录
+### 3. 批量处理整个目录（保留子目录结构，防止同名覆盖）
 
 ```bash
 python3 -m vod_video_cleaner ./videos_dir -o ./output --report ./output/batch_report.json
