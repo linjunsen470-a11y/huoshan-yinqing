@@ -347,6 +347,73 @@ class TestVodClientContracts(unittest.TestCase):
         with self.assertRaises(VodClientError):
             client.run_cleaning_pipeline("vid_src_1")
 
+        # Case 3: OutputUrl points to HLS index.m3u8 with no valid fallback -> rejected
+        output_url_hls_service = StrictFakeVodService(
+            {
+                "StartWorkflow": {"ResponseMetadata": {}, "Result": {"RunId": "wf_url_hls"}},
+                "GetWorkflowExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "wf_url_hls", "Vid": "vid_src_1", "Status": "0"},
+                },
+                "GetWorkflowExecutionResult": {
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "Vid": "vid_src_1",
+                        "RunId": "wf_url_hls",
+                        "Status": "0",
+                        "OutputUrl": "https://play.example/stream/index.m3u8",
+                    },
+                },
+            }
+        )
+        client._service = output_url_hls_service
+        with self.assertRaises(VodClientError):
+            client.run_cleaning_pipeline("vid_src_1")
+
+        # Case 4: Distinct OutputVid whose PlayInfoList has MP3 first, MP4 second -> selects MP4
+        output_vid_mixed_service = StrictFakeVodService(
+            {
+                "StartWorkflow": {"ResponseMetadata": {}, "Result": {"RunId": "wf_outvid"}},
+                "GetWorkflowExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "wf_outvid", "Vid": "vid_src_1", "Status": "0"},
+                },
+                "GetWorkflowExecutionResult": {
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "Vid": "vid_src_1",
+                        "OutputVid": "vid_new_out_1",
+                        "RunId": "wf_outvid",
+                        "Status": "0",
+                        "OutputUrl": "https://play.example/stream/index.m3u8",
+                    },
+                },
+                "GetPlayInfo": {
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "PlayInfoList": [
+                            {
+                                "FileId": "f_mp3",
+                                "FileType": "audio",
+                                "Format": "mp3",
+                                "MainPlayUrl": "https://play.example/audio.mp3",
+                            },
+                            {
+                                "FileId": "f_mp4",
+                                "FileType": "video",
+                                "Format": "mp4",
+                                "MainPlayUrl": "https://play.example/video.mp4",
+                            },
+                        ]
+                    },
+                },
+            }
+        )
+        client._service = output_vid_mixed_service
+        mixed_res = client.run_cleaning_pipeline("vid_src_1")
+        self.assertEqual(mixed_res.output_vid, "vid_new_out_1")
+        self.assertEqual(mixed_res.download_url, "https://play.example/video.mp4")
+
     def test_template_workflow_numeric_failure_and_no_source_fallback(self) -> None:
         """Numeric error codes (1000-2999) fail immediately; missing artifact never downloads source."""
         # Case 1: server error code "1001"

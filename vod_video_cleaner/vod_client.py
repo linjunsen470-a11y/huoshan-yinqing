@@ -417,15 +417,19 @@ class VolcengineVodClient:
 
         # 2. Distinct OutputVid produced by workflow (must differ from original source_vid)
         output_vid = detail_result.get("OutputVid") or exec_result.get("OutputVid")
+        output_vid_error: VodClientError | None = None
         if output_vid and str(output_vid) != str(source_vid or ""):
-            play_url = self.get_play_url(str(output_vid), need_original=True)
-            return ExecutionResult(
-                run_id=run_id,
-                status=status,
-                output_vid=str(output_vid),
-                download_url=play_url,
-                raw_result={"execution": exec_result, "result": detail_result},
-            )
+            try:
+                play_url = self.get_play_url(str(output_vid), need_original=True)
+                return ExecutionResult(
+                    run_id=run_id,
+                    status=status,
+                    output_vid=str(output_vid),
+                    download_url=play_url,
+                    raw_result={"execution": exec_result, "result": detail_result},
+                )
+            except VodClientError as exc:
+                output_vid_error = exc
 
         # 3. TranscodeInfos[].FileId filtered to direct single-file videos, matched against GetPlayInfo
         transcode_infos = detail_result.get("TranscodeInfos") or []
@@ -452,6 +456,9 @@ class VolcengineVodClient:
                 raw_result={"execution": exec_result, "result": detail_result},
             )
 
+        if output_vid_error is not None:
+            raise output_vid_error
+
         if transcode_infos and not file_ids:
             raise VodClientError(
                 f"VOD 模板工作流已完成 (RunId={run_id}, Status={status})，但 TranscodeInfos 中"
@@ -460,8 +467,8 @@ class VolcengineVodClient:
 
         raise VodClientError(
             f"VOD 模板工作流已完成 (RunId={run_id}, Status={status})，但未在 "
-            f"GetWorkflowExecutionResult 中找到可确认的处理产物（缺少 OutputUrl、"
-            f"新 OutputVid 或可直下视频的 TranscodeInfos[].FileId）；为避免误将原片当作已处理成品，已中止下载。"
+            f"GetWorkflowExecutionResult 中找到可确认的处理产物（缺少可直下视频的 OutputUrl、"
+            f"新 OutputVid 或 TranscodeInfos[].FileId）；为避免误将原片当作已处理成品，已中止下载。"
         )
 
     def start_subtitle_erasure(self, vid: str) -> str:
@@ -667,32 +674,59 @@ class VolcengineVodClient:
         )
 
     def _extract_output_url(self, result: dict[str, Any]) -> str | None:
+        if not isinstance(result, dict):
+            return None
         for key in ("OutputUrl", "DownloadUrl", "MainPlayUrl"):
-            if result.get(key):
-                return str(result[key])
+            candidate = str(result.get(key) or "").strip()
+            if candidate and _is_direct_video_artifact(
+                result,
+                require_explicit_video_type=False,
+                allow_unspecified_format=False,
+                url=candidate,
+            ):
+                return candidate
         outputs = result.get("Outputs") or result.get("TaskResults") or []
         for item in outputs:
-            if isinstance(item, dict):
-                for key in ("OutputUrl", "DownloadUrl", "Url", "MainPlayUrl"):
-                    if item.get(key):
-                        return str(item[key])
+            if not isinstance(item, dict):
+                continue
+            for key in ("OutputUrl", "DownloadUrl", "Url", "MainPlayUrl"):
+                candidate = str(item.get(key) or "").strip()
+                if candidate and _is_direct_video_artifact(
+                    item,
+                    require_explicit_video_type=False,
+                    allow_unspecified_format=False,
+                    url=candidate,
+                ):
+                    return candidate
         return None
 
     def get_play_url(self, vid: str, *, need_original: bool = True) -> str:
-        """Resolve a downloadable playback URL for a Vid."""
+        """Resolve a directly downloadable single-file video playback URL for a Vid."""
         data = self._call_api(
             "GetPlayInfo",
             method="GET",
             params={
                 "Vid": vid,
                 "Ssl": "1",
+                "FileType": "video",
                 "NeedOriginal": "1" if need_original else "0",
             },
         )
         play_list = data.get("Result", {}).get("PlayInfoList", [])
-        if not play_list or not play_list[0].get("MainPlayUrl"):
-            raise VodClientError(f"无法获取成品视频下载地址 (Vid={vid}): {data}")
-        return str(play_list[0]["MainPlayUrl"])
+        for item in play_list:
+            if not isinstance(item, dict):
+                continue
+            play_url = str(item.get("MainPlayUrl") or "").strip()
+            if play_url and _is_direct_video_artifact(
+                item,
+                require_explicit_video_type=False,
+                allow_unspecified_format=False,
+                url=play_url,
+            ):
+                return play_url
+        raise VodClientError(
+            f"无法获取可直接下载的单文件视频地址 (Vid={vid}，已跳过纯音频或 HLS/DASH 清单): {data}"
+        )
 
     def get_play_url_by_file_ids(self, vid: str, expected_file_ids: Sequence[str]) -> tuple[str, str]:
         """Resolve a directly downloadable single-file video URL matching `expected_file_ids`.
