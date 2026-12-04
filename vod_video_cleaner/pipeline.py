@@ -23,6 +23,7 @@ class VideoJobReport:
     output_path: str | None = None
     cleaned_remote: bool = False
     cleaned_vids: list[str] = field(default_factory=list)
+    cleaned_file_names: list[str] = field(default_factory=list)
     erase_area_count: int = 0
     elapsed_seconds: float = 0.0
     error: str | None = None
@@ -99,8 +100,9 @@ def process_single_video(
 ) -> VideoJobReport:
     """Upload, run VOD subtitle erasure + vocal isolation pipeline, download, and clean up.
 
-    When `cleanup_remote=True`, temporary uploaded source and intermediate VOD media are
-    cleaned up in a `finally` block so failed runs do not leak cloud storage.
+    When `cleanup_remote=True`, temporary uploaded source and intermediate VOD media (both
+    Vid-backed assets and FileName-only TOS artifacts) are cleaned up in a `finally` block
+    so failed runs do not leak cloud storage.
     """
     start = time.monotonic()
     vid: str | None = None
@@ -108,14 +110,20 @@ def process_single_video(
     run_id: str | None = None
     erase_area_count = 0
     temp_vids: list[str] = []
+    temp_file_names: list[str] = []
     cleaned_remote = False
     cleaned_vids: list[str] = []
+    cleaned_file_names: list[str] = []
     saved_path: Path | None = None
     error_message: str | None = None
 
     def _track_temp_vid(candidate: str) -> None:
         if candidate and candidate not in temp_vids:
             temp_vids.append(candidate)
+
+    def _track_temp_file_name(candidate: str) -> None:
+        if candidate and candidate not in temp_file_names:
+            temp_file_names.append(candidate)
 
     try:
         vid = client.upload_video(source)
@@ -124,12 +132,15 @@ def process_single_video(
         exec_result = client.run_cleaning_pipeline(
             vid,
             on_intermediate_vid=_track_temp_vid,
+            on_intermediate_file_name=_track_temp_file_name,
         )
         run_id = exec_result.run_id
         output_vid = exec_result.output_vid
         erase_area_count = len(exec_result.erase_areas)
         for inter_vid in exec_result.intermediate_vids:
             _track_temp_vid(inter_vid)
+        for inter_file in exec_result.intermediate_file_names:
+            _track_temp_file_name(inter_file)
 
         if not exec_result.download_url:
             raise RuntimeError(f"工作流完成但未解析到成品视频下载地址 (RunId={run_id})")
@@ -138,13 +149,22 @@ def process_single_video(
     except Exception as exc:
         error_message = str(exc)
     finally:
-        if cleanup_remote and temp_vids:
-            try:
-                client.delete_media(temp_vids)
-                cleaned_remote = True
-                cleaned_vids = list(temp_vids)
-            except Exception:
-                cleaned_remote = False
+        if cleanup_remote and (temp_vids or temp_file_names):
+            vids_ok = True
+            files_ok = True
+            if temp_vids:
+                try:
+                    client.delete_media(temp_vids)
+                    cleaned_vids = list(temp_vids)
+                except Exception:
+                    vids_ok = False
+            if temp_file_names:
+                try:
+                    client.delete_media_tos_files(temp_file_names)
+                    cleaned_file_names = list(temp_file_names)
+                except Exception:
+                    files_ok = False
+            cleaned_remote = vids_ok and files_ok
 
     elapsed = round(time.monotonic() - start, 2)
     if error_message is None and saved_path is not None:
@@ -157,6 +177,7 @@ def process_single_video(
             output_path=str(saved_path),
             cleaned_remote=cleaned_remote,
             cleaned_vids=cleaned_vids,
+            cleaned_file_names=cleaned_file_names,
             erase_area_count=erase_area_count,
             elapsed_seconds=elapsed,
         )
@@ -170,6 +191,7 @@ def process_single_video(
         output_path=None,
         cleaned_remote=cleaned_remote,
         cleaned_vids=cleaned_vids,
+        cleaned_file_names=cleaned_file_names,
         erase_area_count=erase_area_count,
         elapsed_seconds=elapsed,
         error=error_message or "未知错误",

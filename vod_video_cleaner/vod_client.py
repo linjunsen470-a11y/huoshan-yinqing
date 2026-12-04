@@ -43,11 +43,13 @@ class ExecutionResult:
     run_id: str
     status: str
     output_vid: str | None = None
+    output_file_id: str | None = None
     download_url: str | None = None
     erase_run_id: str | None = None
     voice_run_id: str | None = None
     mux_task_id: str | None = None
     intermediate_vids: list[str] = field(default_factory=list)
+    intermediate_file_names: list[str] = field(default_factory=list)
     erase_areas: list[dict[str, Any]] = field(default_factory=list)
     raw_result: dict[str, Any] | None = None
 
@@ -55,6 +57,54 @@ class ExecutionResult:
 def _is_url(value: str) -> bool:
     parsed = urlparse(value)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _format_vcreative_media_ref(media_obj: dict[str, Any]) -> str | None:
+    """Format a VOD Execution artifact (`Vid` or `FileName`) for AsyncVCreativeTask.
+
+    Official Volcengine VOD AudioExtract responses commonly return `FileName` (e.g. `"speech.aac"`)
+    without `Vid`. AsyncVCreativeTask (`loki://167984726`) accepts both `vid://<Vid>` and
+    `directurl://<FileName>`.
+    """
+    if not isinstance(media_obj, dict):
+        return None
+    vid = str(media_obj.get("Vid") or "").strip()
+    if vid:
+        return f"vid://{vid}"
+    file_name = str(media_obj.get("FileName") or "").strip()
+    if file_name:
+        return f"directurl://{file_name}"
+    return None
+
+
+def _normalize_vcreative_ref(ref: str) -> str:
+    if ref.startswith(("vid://", "directurl://", "http://", "https://")):
+        return ref
+    return f"vid://{ref}"
+
+
+def _classify_workflow_status(status: Any) -> tuple[str, str]:
+    """Classify GetWorkflowExecution / GetWorkflowExecutionResult Status values.
+
+    Official Volcengine GetWorkflowExecution status contract:
+      - `"0"`: succeeded
+      - `"PendingStart"` / `"Running"`: in progress
+      - `"1000"`..`"1999"`: user error failure
+      - `"2000"`..`"2999"`: system error failure
+      - `"Terminated"`: terminated by user
+    """
+    raw = "" if status is None else str(status).strip()
+    if raw == "0":
+        return "success", raw
+    if raw in {"PendingStart", "Running", ""}:
+        return "running", raw
+    if raw in {"Terminated", "Failed", "Error", "Canceled"}:
+        return "failed", raw
+    if raw.isdigit():
+        return "failed", raw
+    if raw in {"Success", "Finished", "Completed"}:
+        return "success", raw
+    return "running", raw
 
 
 class VolcengineVodClient:
@@ -164,7 +214,7 @@ class VolcengineVodClient:
         else:
             messages.append(
                 "未配置 VOD_WORKFLOW_TEMPLATE_ID，实际执行时将通过 VOD 2025-01-01 StartExecution "
-                "（Erase 自动去字幕 + AudioExtract 人声分离）+ AsyncVCreativeTask 云端合流完成处理。"
+                "（Erase 自动去字幕 -> AudioExtract 人声分离）+ AsyncVCreativeTask 云端合流完成处理。"
             )
 
         return EnvironmentCheckResult(
@@ -259,8 +309,13 @@ class VolcengineVodClient:
             raise VodClientError(f"StartWorkflow 未返回 RunId: {data}")
         return str(run_id)
 
-    def wait_for_template_workflow(self, run_id: str, *, fallback_vid: str | None = None) -> ExecutionResult:
-        """Poll GET GetWorkflowExecution for a template workflow and resolve download URL."""
+    def wait_for_template_workflow(self, run_id: str, *, source_vid: str | None = None) -> ExecutionResult:
+        """Poll GET GetWorkflowExecution for a template workflow and resolve a verified output artifact.
+
+        Never falls back to downloading the original uploaded `source_vid`: if no processed
+        artifact (`OutputUrl`, new `OutputVid`, or `TranscodeInfos[].FileId`) can be verified,
+        raises `VodClientError`.
+        """
         deadline = time.monotonic() + self.config.poll_timeout
         while time.monotonic() < deadline:
             data = self._call_api(
@@ -269,42 +324,94 @@ class VolcengineVodClient:
                 params={"RunId": run_id},
             )
             result = data.get("Result", {})
-            status = result.get("Status", "")
-            if status in {"Success", "Finished", "Completed"}:
-                download_url = self._extract_output_url(result)
-                output_vid = result.get("OutputVid") or result.get("Vid")
-                if not download_url:
-                    try:
-                        detail_data = self._call_api(
-                            "GetWorkflowExecutionResult",
-                            method="GET",
-                            params={"RunId": run_id},
-                        )
-                        detail_result = detail_data.get("Result", {})
-                        download_url = self._extract_output_url(detail_result)
-                        output_vid = (
-                            output_vid
-                            or detail_result.get("OutputVid")
-                            or detail_result.get("Vid")
-                        )
-                    except VodClientError:
-                        pass
-                target_vid = output_vid or fallback_vid
-                if not download_url and target_vid:
-                    download_url = self.get_play_url(str(target_vid))
-                return ExecutionResult(
+            state, raw_status = _classify_workflow_status(result.get("Status"))
+            if state == "success":
+                return self._resolve_template_workflow_output(
                     run_id=run_id,
-                    status=status,
-                    output_vid=str(target_vid) if target_vid else None,
-                    download_url=download_url,
-                    raw_result=result,
+                    status=raw_status,
+                    exec_result=result,
+                    source_vid=source_vid,
                 )
-            if status in {"Failed", "Error", "Terminated", "Canceled"}:
+            if state == "failed":
                 raise VodClientError(
-                    f"VOD 工作流执行失败 (RunId={run_id}, Status={status}): {result}"
+                    f"VOD 模板工作流执行失败 (RunId={run_id}, Status={raw_status}): {result}"
                 )
             time.sleep(self.config.poll_interval)
-        raise VodClientError(f"VOD 工作流轮询超时 (RunId={run_id})")
+        raise VodClientError(f"VOD 模板工作流轮询超时 (RunId={run_id})")
+
+    def _resolve_template_workflow_output(
+        self,
+        *,
+        run_id: str,
+        status: str,
+        exec_result: dict[str, Any],
+        source_vid: str | None,
+    ) -> ExecutionResult:
+        detail_data = self._call_api(
+            "GetWorkflowExecutionResult",
+            method="GET",
+            params={"RunId": run_id},
+        )
+        detail_result = detail_data.get("Result", {})
+        detail_state, detail_status = _classify_workflow_status(detail_result.get("Status"))
+        if detail_state == "failed":
+            raise VodClientError(
+                f"VOD 模板工作流结果失败 (RunId={run_id}, Status={detail_status}): {detail_result}"
+            )
+
+        # 1. Explicit direct output URL returned by workflow result
+        download_url = (
+            self._extract_output_url(detail_result)
+            or self._extract_output_url(exec_result)
+        )
+        if download_url:
+            out_vid = detail_result.get("OutputVid") or exec_result.get("OutputVid")
+            return ExecutionResult(
+                run_id=run_id,
+                status=status,
+                output_vid=str(out_vid) if out_vid else None,
+                download_url=download_url,
+                raw_result={"execution": exec_result, "result": detail_result},
+            )
+
+        # 2. Distinct OutputVid produced by workflow (must differ from original source_vid)
+        output_vid = detail_result.get("OutputVid") or exec_result.get("OutputVid")
+        if output_vid and str(output_vid) != str(source_vid or ""):
+            play_url = self.get_play_url(str(output_vid), need_original=True)
+            return ExecutionResult(
+                run_id=run_id,
+                status=status,
+                output_vid=str(output_vid),
+                download_url=play_url,
+                raw_result={"execution": exec_result, "result": detail_result},
+            )
+
+        # 3. TranscodeInfos[].FileId matched against GetPlayInfo (NeedOriginal="0")
+        transcode_infos = detail_result.get("TranscodeInfos") or []
+        file_ids = [
+            str(item["FileId"]).strip()
+            for item in transcode_infos
+            if isinstance(item, dict) and str(item.get("FileId") or "").strip()
+        ]
+        result_vid = str(
+            detail_result.get("Vid") or exec_result.get("Vid") or source_vid or ""
+        ).strip()
+        if file_ids and result_vid:
+            matched_file_id, matched_url = self.get_play_url_by_file_ids(result_vid, file_ids)
+            return ExecutionResult(
+                run_id=run_id,
+                status=status,
+                output_vid=result_vid,
+                output_file_id=matched_file_id,
+                download_url=matched_url,
+                raw_result={"execution": exec_result, "result": detail_result},
+            )
+
+        raise VodClientError(
+            f"VOD 模板工作流已完成 (RunId={run_id}, Status={status})，但未在 "
+            f"GetWorkflowExecutionResult 中找到可确认的处理产物（缺少 OutputUrl、"
+            f"新 OutputVid 或 TranscodeInfos[].FileId）；为避免误将原片当作已处理成品，已中止下载。"
+        )
 
     def start_subtitle_erasure(self, vid: str) -> str:
         """Submit a VOD 2025-01-01 StartExecution auto subtitle erasure task."""
@@ -368,15 +475,19 @@ class VolcengineVodClient:
             time.sleep(self.config.poll_interval)
         raise VodClientError(f"VOD GetExecution 轮询超时 (RunId={run_id})")
 
-    def start_video_audio_mux(self, video_vid: str, voice_vid: str) -> str:
-        """Replace the erased video's audio with the isolated vocal track in VOD cloud."""
+    def start_video_audio_mux(self, video_ref: str, audio_ref: str) -> str:
+        """Replace the erased video's audio with the isolated vocal track in VOD cloud.
+
+        Both `video_ref` and `audio_ref` accept `vid://<Vid>`, `directurl://<FileName>`,
+        or a bare Vid (normalized to `vid://<Vid>`).
+        """
         payload = {
             "Uploader": self.config.space_name,
             "WorkflowId": COMPILE_VIDEO_AUDIO_WORKFLOW_ID,
             "ParamObj": {
                 "space_name": self.config.space_name,
-                "video": f"vid://{video_vid}",
-                "audio": f"vid://{voice_vid}",
+                "video": _normalize_vcreative_ref(video_ref),
+                "audio": _normalize_vcreative_ref(audio_ref),
                 "is_audio_reserve": False,
                 "is_video_audio_sync": False,
             },
@@ -428,50 +539,62 @@ class VolcengineVodClient:
         vid: str,
         *,
         on_intermediate_vid: Callable[[str], None] | None = None,
+        on_intermediate_file_name: Callable[[str], None] | None = None,
     ) -> ExecutionResult:
         """Execute subtitle erasure + vocal isolation via template or default VOD 2025-01-01 pipeline."""
         if self.config.workflow_template_id:
             run_id = self.start_template_workflow(vid)
-            return self.wait_for_template_workflow(run_id, fallback_vid=vid)
+            return self.wait_for_template_workflow(run_id, source_vid=vid)
 
         intermediate_vids: list[str] = []
+        intermediate_file_names: list[str] = []
 
-        def _record_intermediate(candidate: str | None) -> None:
-            if candidate and candidate != vid and candidate not in intermediate_vids:
-                intermediate_vids.append(candidate)
+        def _record_artifact(media_obj: Any) -> None:
+            if not isinstance(media_obj, dict):
+                return
+            art_vid = str(media_obj.get("Vid") or "").strip()
+            art_file = str(media_obj.get("FileName") or "").strip()
+            if art_vid and art_vid != vid and art_vid not in intermediate_vids:
+                intermediate_vids.append(art_vid)
                 if on_intermediate_vid is not None:
-                    on_intermediate_vid(candidate)
+                    on_intermediate_vid(art_vid)
+            elif not art_vid and art_file and art_file not in intermediate_file_names:
+                intermediate_file_names.append(art_file)
+                if on_intermediate_file_name is not None:
+                    on_intermediate_file_name(art_file)
 
+        # Step 1: Run subtitle erasure first; only submit voice separation after erasure succeeds
+        # so an early erasure failure never leaves an untracked AudioExtract job running in cloud.
         erase_run_id = self.start_subtitle_erasure(vid)
-        voice_run_id = self.start_voice_separation(vid)
-
         erase_result = self.wait_for_execution(erase_run_id)
         erase_task = erase_result.get("Output", {}).get("Task", {}).get("Erase", {})
-        erased_vid = erase_task.get("File", {}).get("Vid")
-        if not erased_vid:
+        erase_file = erase_task.get("File") or {}
+        erased_video_ref = _format_vcreative_media_ref(erase_file)
+        if not erased_video_ref:
             raise VodClientError(
-                f"字幕擦除完成但未返回新 Vid (RunId={erase_run_id}): {erase_result}"
+                f"字幕擦除完成但未返回有效产物 Vid 或 FileName (RunId={erase_run_id}): {erase_result}"
             )
-        erased_vid = str(erased_vid)
-        _record_intermediate(erased_vid)
+        _record_artifact(erase_file)
         erase_areas = erase_task.get("Info", {}).get("Areas") or []
 
+        # Step 2: Run voice separation; official VOD responses may return FileName without Vid.
+        voice_run_id = self.start_voice_separation(vid)
         voice_result = self.wait_for_execution(voice_run_id)
         audio_extract = voice_result.get("Output", {}).get("Task", {}).get("AudioExtract", {})
-        voice_vid = audio_extract.get("Voice", {}).get("Vid")
-        background_vid = audio_extract.get("Background", {}).get("Vid")
-        if background_vid:
-            _record_intermediate(str(background_vid))
-        if not voice_vid:
+        voice_obj = audio_extract.get("Voice") or {}
+        background_obj = audio_extract.get("Background") or {}
+        _record_artifact(background_obj)
+        voice_audio_ref = _format_vcreative_media_ref(voice_obj)
+        if not voice_audio_ref:
             raise VodClientError(
-                f"人声分离完成但未返回人声 Vid (RunId={voice_run_id}): {voice_result}"
+                f"人声分离完成但未返回有效人声 Vid 或 FileName (RunId={voice_run_id}): {voice_result}"
             )
-        voice_vid = str(voice_vid)
-        _record_intermediate(voice_vid)
+        _record_artifact(voice_obj)
 
-        mux_task_id = self.start_video_audio_mux(erased_vid, voice_vid)
+        # Step 3: Mux subtitle-erased video + isolated pure vocal track in VOD cloud.
+        mux_task_id = self.start_video_audio_mux(erased_video_ref, voice_audio_ref)
         final_vid = self.wait_for_v_creative_task(mux_task_id)
-        download_url = self.get_play_url(final_vid)
+        download_url = self.get_play_url(final_vid, need_original=True)
 
         return ExecutionResult(
             run_id=f"{erase_run_id}+{voice_run_id}+{mux_task_id}",
@@ -482,6 +605,7 @@ class VolcengineVodClient:
             voice_run_id=voice_run_id,
             mux_task_id=mux_task_id,
             intermediate_vids=intermediate_vids,
+            intermediate_file_names=intermediate_file_names,
             erase_areas=erase_areas if isinstance(erase_areas, list) else [],
             raw_result={
                 "erase": erase_result,
@@ -503,17 +627,47 @@ class VolcengineVodClient:
                         return str(item[key])
         return None
 
-    def get_play_url(self, vid: str) -> str:
-        """Resolve a downloadable playback URL for a processed Vid."""
+    def get_play_url(self, vid: str, *, need_original: bool = True) -> str:
+        """Resolve a downloadable playback URL for a Vid."""
         data = self._call_api(
             "GetPlayInfo",
             method="GET",
-            params={"Vid": vid, "Ssl": "1", "NeedOriginal": "1"},
+            params={
+                "Vid": vid,
+                "Ssl": "1",
+                "NeedOriginal": "1" if need_original else "0",
+            },
         )
         play_list = data.get("Result", {}).get("PlayInfoList", [])
         if not play_list or not play_list[0].get("MainPlayUrl"):
             raise VodClientError(f"无法获取成品视频下载地址 (Vid={vid}): {data}")
         return str(play_list[0]["MainPlayUrl"])
+
+    def get_play_url_by_file_ids(self, vid: str, expected_file_ids: Sequence[str]) -> tuple[str, str]:
+        """Resolve a processed transcode URL matching one of `expected_file_ids` (never original source)."""
+        expected_set = {str(fid).strip() for fid in expected_file_ids if str(fid).strip()}
+        data = self._call_api(
+            "GetPlayInfo",
+            method="GET",
+            params={
+                "Vid": vid,
+                "Ssl": "1",
+                "NeedOriginal": "0",
+                "GetAll": "true",
+            },
+        )
+        play_list = data.get("Result", {}).get("PlayInfoList", [])
+        for item in play_list:
+            if not isinstance(item, dict):
+                continue
+            file_id = str(item.get("FileId") or "").strip()
+            play_url = str(item.get("MainPlayUrl") or "").strip()
+            if file_id in expected_set and play_url:
+                return file_id, play_url
+        raise VodClientError(
+            f"在 GetPlayInfo 结果中未找到与工作流产物 FileId ({sorted(expected_set)}) 匹配的下载地址 "
+            f"(Vid={vid})；为避免误下载原片，已中止。"
+        )
 
     def download_file(self, url: str, destination: Path) -> Path:
         """Stream-download the processed video to local disk."""
@@ -527,7 +681,7 @@ class VolcengineVodClient:
         return destination
 
     def delete_media(self, vids: str | Sequence[str]) -> None:
-        """Delete temporary uploaded/intermediate media from VOD to save storage cost."""
+        """Delete temporary uploaded/intermediate media by Vid via GET DeleteMedia."""
         if isinstance(vids, str):
             vid_list = [vids] if vids else []
         else:
@@ -539,4 +693,18 @@ class VolcengineVodClient:
             "DeleteMedia",
             method="GET",
             params={"Vids": ",".join(unique_vids)},
+        )
+
+    def delete_media_tos_files(self, file_names: Sequence[str]) -> None:
+        """Delete FileName-only intermediate TOS artifacts via form POST DeleteMediaTosFile."""
+        unique_files = list(dict.fromkeys(f for f in file_names if f))
+        if not unique_files:
+            return
+        self._call_api(
+            "DeleteMediaTosFile",
+            method="FORM",
+            form={
+                "SpaceName": self.config.space_name,
+                "FileNames": json.dumps(unique_files),
+            },
         )

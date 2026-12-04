@@ -41,6 +41,7 @@ class StrictFakeVodService:
         "GetWorkflowExecutionResult": "GET",
         "GetPlayInfo": "GET",
         "DeleteMedia": "GET",
+        "DeleteMediaTosFile": "FORM",
         "AsyncVCreativeTask": "JSON",
         "GetVCreativeTaskResult": "GET",
         "StartExecution": "JSON",
@@ -110,7 +111,7 @@ class TestVodClientContracts(unittest.TestCase):
             space_name="demo-space",
             region="cn-north-1",
             workflow_template_id=template_id,
-            poll_interval=1,
+            poll_interval=0,
             poll_timeout=30,
         )
 
@@ -173,25 +174,58 @@ class TestVodClientContracts(unittest.TestCase):
         self.assertEqual(fake_service.calls[1][0], "GET")
         self.assertEqual(fake_service.calls[1][1], "QueryUploadTaskInfo")
 
-    def test_template_workflow_uses_get_start_workflow(self) -> None:
+    def test_template_workflow_official_status_codes_and_verified_artifact(self) -> None:
+        """Uses official GetWorkflowExecution Status='PendingStart' -> '0' and TranscodeInfos FileId."""
+        poll_statuses = iter(["PendingStart", "Running", "0"])
+
+        def handle_wf_exec(_params: dict[str, Any], _payload: Any) -> dict[str, Any]:
+            return {
+                "ResponseMetadata": {},
+                "Result": {
+                    "RunId": "wf_run_1",
+                    "Vid": "vid_src_1",
+                    "TemplateId": "tpl_999",
+                    "SpaceName": "demo-space",
+                    "Status": next(poll_statuses),
+                },
+            }
+
         fake_service = StrictFakeVodService(
             {
                 "StartWorkflow": {
                     "ResponseMetadata": {},
                     "Result": {"RunId": "wf_run_1"},
                 },
-                "GetWorkflowExecution": {
-                    "ResponseMetadata": {},
-                    "Result": {"Status": "Success", "Vid": "vid_out_tpl"},
-                },
+                "GetWorkflowExecution": handle_wf_exec,
                 "GetWorkflowExecutionResult": {
                     "ResponseMetadata": {},
-                    "Result": {"Vid": "vid_out_tpl"},
+                    "Result": {
+                        "Vid": "vid_src_1",
+                        "RunId": "wf_run_1",
+                        "SpaceName": "demo-space",
+                        "TemplateId": "tpl_999",
+                        "Status": "0",
+                        "TranscodeInfos": [
+                            {
+                                "FileId": "file_cleaned_1",
+                                "StoreUri": "tos-cn-v/cleaned_out.mp4",
+                            }
+                        ],
+                    },
                 },
                 "GetPlayInfo": {
                     "ResponseMetadata": {},
                     "Result": {
-                        "PlayInfoList": [{"MainPlayUrl": "https://play.example/tpl_out.mp4"}]
+                        "PlayInfoList": [
+                            {
+                                "FileId": "file_other_stream",
+                                "MainPlayUrl": "https://play.example/other.mp4",
+                            },
+                            {
+                                "FileId": "file_cleaned_1",
+                                "MainPlayUrl": "https://play.example/tpl_cleaned.mp4",
+                            },
+                        ]
                     },
                 },
             }
@@ -201,16 +235,67 @@ class TestVodClientContracts(unittest.TestCase):
 
         res = client.run_cleaning_pipeline("vid_src_1")
         self.assertEqual(res.run_id, "wf_run_1")
-        self.assertEqual(res.download_url, "https://play.example/tpl_out.mp4")
+        self.assertEqual(res.status, "0")
+        self.assertEqual(res.output_file_id, "file_cleaned_1")
+        self.assertEqual(res.download_url, "https://play.example/tpl_cleaned.mp4")
 
+        # Verify StartWorkflow used GET query params
         self.assertEqual(fake_service.calls[0][0], "GET")
         self.assertEqual(fake_service.calls[0][1], "StartWorkflow")
         self.assertEqual(
             fake_service.calls[0][2],
             {"Vid": "vid_src_1", "TemplateId": "tpl_999"},
         )
+        # Verify GetPlayInfo requested NeedOriginal="0"
+        play_call = [c for c in fake_service.calls if c[1] == "GetPlayInfo"][0]
+        self.assertEqual(play_call[2]["NeedOriginal"], "0")
 
-    def test_default_pipeline_runs_erase_voice_separation_and_cloud_mux(self) -> None:
+    def test_template_workflow_numeric_failure_and_no_source_fallback(self) -> None:
+        """Numeric error codes (1000-2999) fail immediately; missing artifact never downloads source."""
+        # Case 1: server error code "1001"
+        fail_service = StrictFakeVodService(
+            {
+                "StartWorkflow": {"ResponseMetadata": {}, "Result": {"RunId": "wf_err"}},
+                "GetWorkflowExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "wf_err", "Status": "1001"},
+                },
+            }
+        )
+        client = VolcengineVodClient(self._make_config(template_id="tpl_999"))
+        client._service = fail_service
+        with self.assertRaises(VodClientError) as ctx:
+            client.run_cleaning_pipeline("vid_src_1")
+        self.assertIn("1001", str(ctx.exception))
+
+        # Case 2: Status="0" but only Snapshots (no OutputUrl / OutputVid / TranscodeInfos)
+        no_out_service = StrictFakeVodService(
+            {
+                "StartWorkflow": {"ResponseMetadata": {}, "Result": {"RunId": "wf_snap"}},
+                "GetWorkflowExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "wf_snap", "Vid": "vid_src_1", "Status": "0"},
+                },
+                "GetWorkflowExecutionResult": {
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "Vid": "vid_src_1",
+                        "RunId": "wf_snap",
+                        "Status": "0",
+                        "Snapshots": [{"Type": "Sample"}],
+                    },
+                },
+            }
+        )
+        client._service = no_out_service
+        with self.assertRaises(VodClientError) as ctx2:
+            client.run_cleaning_pipeline("vid_src_1")
+        self.assertIn("原片", str(ctx2.exception))
+        # Must NOT have called GetPlayInfo on the source Vid
+        self.assertFalse(any(c[1] == "GetPlayInfo" for c in no_out_service.calls))
+
+    def test_default_pipeline_official_filename_voice_and_sequential_order(self) -> None:
+        """Uses official AudioExtract response (FileName without Vid) and sequential Erase -> Voice."""
         start_exec_calls: list[dict[str, Any]] = []
 
         def handle_start_exec(_params: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -227,9 +312,12 @@ class TestVodClientContracts(unittest.TestCase):
                 return {
                     "ResponseMetadata": {},
                     "Result": {
+                        "RunId": "run_erase",
                         "Status": "Success",
                         "Output": {
+                            "Type": "Task",
                             "Task": {
+                                "Type": "Erase",
                                 "Erase": {
                                     "File": {"Vid": "vid_erased_1", "FileName": "erased.mp4"},
                                     "Info": {
@@ -237,23 +325,29 @@ class TestVodClientContracts(unittest.TestCase):
                                         "Height": 1080,
                                         "Areas": [{"Start": 0.0, "End": 5.0}],
                                     },
-                                }
-                            }
+                                },
+                            },
                         },
                     },
                 }
             if run_id == "run_audioextract":
+                # Exact official Volcengine vocal-background-audio-separation response shape:
+                # Voice and Background contain FileName + Size, with NO Vid field.
                 return {
                     "ResponseMetadata": {},
                     "Result": {
+                        "RunId": "run_audioextract",
                         "Status": "Success",
                         "Output": {
+                            "Type": "Task",
                             "Task": {
+                                "Type": "AudioExtract",
                                 "AudioExtract": {
-                                    "Voice": {"Vid": "vid_voice_1", "FileName": "voice.m4a"},
-                                    "Background": {"Vid": "vid_bgm_1", "FileName": "bgm.m4a"},
-                                }
-                            }
+                                    "Duration": 152.085,
+                                    "Voice": {"Size": "2519064", "FileName": "speech.aac"},
+                                    "Background": {"Size": "2845721", "FileName": "background.aac"},
+                                },
+                            },
                         },
                     },
                 }
@@ -288,39 +382,57 @@ class TestVodClientContracts(unittest.TestCase):
         client = VolcengineVodClient(self._make_config(template_id=""))
         client._service = fake_service
 
-        tracked_intermediates: list[str] = []
+        tracked_vids: list[str] = []
+        tracked_files: list[str] = []
         res = client.run_cleaning_pipeline(
-            "vid_src_1", on_intermediate_vid=tracked_intermediates.append
+            "vid_src_1",
+            on_intermediate_vid=tracked_vids.append,
+            on_intermediate_file_name=tracked_files.append,
         )
 
         self.assertEqual(res.status, "Success")
         self.assertEqual(res.output_vid, "vid_final_1")
         self.assertEqual(res.download_url, "https://play.example/final.mp4")
-        self.assertEqual(res.erase_run_id, "run_erase")
-        self.assertEqual(res.voice_run_id, "run_audioextract")
-        self.assertEqual(res.mux_task_id, "vc_mux_1")
-        self.assertEqual(len(res.erase_areas), 1)
+        self.assertEqual(tracked_vids, ["vid_erased_1"])
+        self.assertEqual(set(tracked_files), {"speech.aac", "background.aac"})
+
+        # Verify Erase completed (GetExecution) BEFORE AudioExtract was submitted
+        action_sequence = [c[1] for c in fake_service.calls]
         self.assertEqual(
-            set(tracked_intermediates),
-            {"vid_erased_1", "vid_voice_1", "vid_bgm_1"},
+            action_sequence[:4],
+            ["StartExecution", "GetExecution", "StartExecution", "GetExecution"],
         )
 
-        # Verify exact StartExecution payloads
-        self.assertEqual(len(start_exec_calls), 2)
-        self.assertEqual(start_exec_calls[0]["Operation"]["Task"]["Type"], "Erase")
-        self.assertEqual(
-            start_exec_calls[0]["Operation"]["Task"]["Erase"]["Auto"]["Type"], "Subtitle"
-        )
-        self.assertEqual(start_exec_calls[1]["Operation"]["Task"]["Type"], "AudioExtract")
-        self.assertTrue(start_exec_calls[1]["Operation"]["Task"]["AudioExtract"]["Voice"])
-
-        # Verify AsyncVCreativeTask mux payload
+        # Verify AsyncVCreativeTask muxes vid:// erased video with directurl:// speech.aac
         mux_call = [c for c in fake_service.calls if c[1] == "AsyncVCreativeTask"][0]
         self.assertEqual(mux_call[0], "JSON")
         self.assertEqual(mux_call[3]["WorkflowId"], COMPILE_VIDEO_AUDIO_WORKFLOW_ID)
         self.assertEqual(mux_call[3]["ParamObj"]["video"], "vid://vid_erased_1")
-        self.assertEqual(mux_call[3]["ParamObj"]["audio"], "vid://vid_voice_1")
+        self.assertEqual(mux_call[3]["ParamObj"]["audio"], "directurl://speech.aac")
         self.assertFalse(mux_call[3]["ParamObj"]["is_audio_reserve"])
+
+    def test_default_pipeline_does_not_submit_voice_when_erase_fails(self) -> None:
+        fake_service = StrictFakeVodService(
+            {
+                "StartExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "run_erase_fail"},
+                },
+                "GetExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "run_erase_fail", "Status": "Failed", "Code": "InternalError"},
+                },
+            }
+        )
+        client = VolcengineVodClient(self._make_config(template_id=""))
+        client._service = fake_service
+
+        with self.assertRaises(VodClientError):
+            client.run_cleaning_pipeline("vid_src_1")
+
+        start_calls = [c for c in fake_service.calls if c[1] == "StartExecution"]
+        self.assertEqual(len(start_calls), 1)
+        self.assertEqual(start_calls[0][3]["Operation"]["Task"]["Type"], "Erase")
 
 
 class TestPipeline(unittest.TestCase):
@@ -386,7 +498,8 @@ class TestPipeline(unittest.TestCase):
                     status="Success",
                     output_vid="out_vid_a",
                     download_url="https://dl/a.mp4",
-                    intermediate_vids=["inter_a1", "inter_a2"],
+                    intermediate_vids=["inter_a1"],
+                    intermediate_file_names=["speech_a.aac", "bgm_a.aac"],
                 ),
                 ExecutionResult(
                     run_id="run_b",
@@ -421,11 +534,15 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(p_a.read_bytes(), b"cleaned:https://dl/a.mp4")
             self.assertEqual(p_b.read_bytes(), b"cleaned:https://dl/b.mp4")
 
-            # Verify source + intermediate vids were cleaned up
+            # Verify both Vid-based and FileName-based intermediates were cleaned up
             self.assertEqual(mock_client.delete_media.call_count, 2)
-            first_cleanup = mock_client.delete_media.call_args_list[0].args[0]
-            self.assertEqual(first_cleanup, ["vid_a", "inter_a1", "inter_a2"])
-
+            self.assertEqual(
+                mock_client.delete_media.call_args_list[0].args[0],
+                ["vid_a", "inter_a1"],
+            )
+            mock_client.delete_media_tos_files.assert_called_once_with(
+                ["speech_a.aac", "bgm_a.aac"]
+            )
             self.assertTrue(report_file.is_file())
             saved = json.loads(report_file.read_text(encoding="utf-8"))
             self.assertEqual(len(saved), 2)
@@ -434,9 +551,16 @@ class TestPipeline(unittest.TestCase):
         mock_client = MagicMock()
         mock_client.upload_video.return_value = "vid_leaked_source"
 
-        def fail_midway(_vid: str, *, on_intermediate_vid=None) -> ExecutionResult:
+        def fail_midway(
+            _vid: str,
+            *,
+            on_intermediate_vid=None,
+            on_intermediate_file_name=None,
+        ) -> ExecutionResult:
             if on_intermediate_vid is not None:
                 on_intermediate_vid("vid_partial_erased")
+            if on_intermediate_file_name is not None:
+                on_intermediate_file_name("speech.aac")
             raise VodClientError("simulated execution failure")
 
         mock_client.run_cleaning_pipeline.side_effect = fail_midway
@@ -453,9 +577,11 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(report.vid, "vid_leaked_source")
         self.assertTrue(report.cleaned_remote)
         self.assertEqual(report.cleaned_vids, ["vid_leaked_source", "vid_partial_erased"])
+        self.assertEqual(report.cleaned_file_names, ["speech.aac"])
         mock_client.delete_media.assert_called_once_with(
             ["vid_leaked_source", "vid_partial_erased"]
         )
+        mock_client.delete_media_tos_files.assert_called_once_with(["speech.aac"])
 
 
 class TestCliDryRun(unittest.TestCase):
