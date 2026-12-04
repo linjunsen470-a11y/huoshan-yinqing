@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
 from .config import VodConfig
+
+COMPILE_VIDEO_AUDIO_WORKFLOW_ID = "loki://167984726"
+
+# Newer VOD 2025-01-01 actions are not yet bundled in volcengine.vod.VodServiceConfig.get_api_info()
+# (as of volcengine 1.0.231). Following Volcengine's official mcp_server_vod implementation, we
+# register them onto VodService.api_info when initializing the service.
+EXTRA_VOD_API_SPECS: dict[str, tuple[str, str, dict[str, str]]] = {
+    "StartExecution": ("POST", "/", {"Action": "StartExecution", "Version": "2025-01-01"}),
+    "GetExecution": ("GET", "/", {"Action": "GetExecution", "Version": "2025-01-01"}),
+}
 
 
 class VodClientError(RuntimeError):
@@ -34,6 +44,11 @@ class ExecutionResult:
     status: str
     output_vid: str | None = None
     download_url: str | None = None
+    erase_run_id: str | None = None
+    voice_run_id: str | None = None
+    mux_task_id: str | None = None
+    intermediate_vids: list[str] = field(default_factory=list)
+    erase_areas: list[dict[str, Any]] = field(default_factory=list)
     raw_result: dict[str, Any] | None = None
 
 
@@ -49,6 +64,15 @@ class VolcengineVodClient:
         self.config = config
         self._service: Any = None
 
+    @staticmethod
+    def register_extra_apis(service: Any) -> None:
+        """Register VOD 2025-01-01 StartExecution/GetExecution actions on VodService.api_info."""
+        from volcengine.ApiInfo import ApiInfo
+
+        for action, (method, path, query) in EXTRA_VOD_API_SPECS.items():
+            if action not in service.api_info:
+                service.api_info[action] = ApiInfo(method, path, dict(query), {}, {})
+
     def _get_service(self) -> Any:
         if self._service is not None:
             return self._service
@@ -62,17 +86,41 @@ class VolcengineVodClient:
         service = VodService(region=self.config.region)
         service.set_ak(self.config.access_key)
         service.set_sk(self.config.secret_key)
+        self.register_extra_apis(service)
         self._service = service
         return service
 
-    def _call_json(self, action: str, method: str = "GET", params: dict[str, Any] | None = None, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _call_api(
+        self,
+        action: str,
+        *,
+        method: str = "GET",
+        params: dict[str, Any] | None = None,
+        form: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         service = self._get_service()
-        params = params or {}
-        if method.upper() == "POST":
-            raw = service.json(action, params, json.dumps(body or {}))
-        else:
-            raw = service.get(action, params)
-        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+        verb = method.upper()
+        try:
+            if verb == "GET":
+                raw = service.get(action, params or {})
+            elif verb == "FORM":
+                raw = service.post(action, params or {}, form or {})
+            elif verb == "JSON":
+                raw = service.json(action, params or {}, json.dumps(body or {}))
+            else:
+                raise ValueError(f"Unsupported VOD call method: {method}")
+        except VodClientError:
+            raise
+        except Exception as exc:
+            detail = exc.args[0] if exc.args else exc
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            raise VodClientError(f"VOD API {action} 调用失败: {detail}") from exc
+
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        data = json.loads(raw) if isinstance(raw, str) else raw
         meta = data.get("ResponseMetadata", {})
         if "Error" in meta:
             err = meta["Error"]
@@ -98,7 +146,7 @@ class VolcengineVodClient:
 
         space_accessible = False
         try:
-            self._call_json(
+            self._call_api(
                 "GetSpaceDetail",
                 method="GET",
                 params={"SpaceName": self.config.space_name},
@@ -111,12 +159,12 @@ class VolcengineVodClient:
         template_configured = bool(self.config.workflow_template_id)
         if template_configured:
             messages.append(
-                f"将复用已配置的工作流模板 ID: `{self.config.workflow_template_id}`。"
+                f"将复用已配置的工作流模板 ID: `{self.config.workflow_template_id}`（GET StartWorkflow）。"
             )
         else:
             messages.append(
-                "未配置 VOD_WORKFLOW_TEMPLATE_ID，实际执行时将使用 VOD StartExecution "
-                "自动编排「智能擦除（去字幕）+ 人声分离」流水线。"
+                "未配置 VOD_WORKFLOW_TEMPLATE_ID，实际执行时将通过 VOD 2025-01-01 StartExecution "
+                "（Erase 自动去字幕 + AudioExtract 人声分离）+ AsyncVCreativeTask 云端合流完成处理。"
             )
 
         return EnvironmentCheckResult(
@@ -158,12 +206,18 @@ class VolcengineVodClient:
         return vid
 
     def _upload_by_url(self, url: str) -> str:
-        data = self._call_json(
+        url_item: dict[str, str] = {"SourceUrl": url}
+        suffix = Path(urlparse(url).path).suffix
+        if suffix and len(suffix) <= 8:
+            url_item["FileExtension"] = suffix
+
+        # Official SDK VodService.upload_media_by_url sends form-encoded POST via self.post()
+        data = self._call_api(
             "UploadMediaByUrl",
-            method="GET",
-            params={
+            method="FORM",
+            form={
                 "SpaceName": self.config.space_name,
-                "URLSets": json.dumps([{"SourceUrl": url}]),
+                "URLSets": json.dumps([url_item]),
             },
         )
         jobs = data.get("Result", {}).get("Data", [])
@@ -173,7 +227,7 @@ class VolcengineVodClient:
 
         deadline = time.monotonic() + self.config.poll_timeout
         while time.monotonic() < deadline:
-            status_data = self._call_json(
+            status_data = self._call_api(
                 "QueryUploadTaskInfo",
                 method="GET",
                 params={"JobIds": job_id},
@@ -183,65 +237,33 @@ class VolcengineVodClient:
                 info = media_infos[0]
                 state = info.get("State", "")
                 if state == "success" and info.get("Vid"):
-                    return info["Vid"]
+                    return str(info["Vid"])
                 if state in {"failed", "error"}:
                     raise VodClientError(f"URL 上传失败: {info}")
             time.sleep(self.config.poll_interval)
         raise VodClientError(f"URL 上传超时 (JobId={job_id})")
 
-    def start_cleaning_workflow(self, vid: str) -> str:
-        """Trigger either the configured VOD workflow template or an on-demand StartExecution pipeline."""
-        if self.config.workflow_template_id:
-            data = self._call_json(
-                "StartWorkflow",
-                method="POST",
-                body={
-                    "Vid": vid,
-                    "TemplateId": self.config.workflow_template_id,
-                },
-            )
-            run_id = data.get("Result", {}).get("RunId")
-            if not run_id:
-                raise VodClientError(f"StartWorkflow 未返回 RunId: {data}")
-            return run_id
-
-        # On-demand unified VOD execution: auto subtitle erasure + vocal isolation (remove BGM & noise)
-        execution_body = {
-            "SpaceName": self.config.space_name,
-            "Input": {
-                "Type": "Vid",
+    def start_template_workflow(self, vid: str) -> str:
+        """Trigger a pre-configured VOD workflow template via GET StartWorkflow."""
+        # Official SDK VodService.start_workflow sends GET query params via self.get()
+        data = self._call_api(
+            "StartWorkflow",
+            method="GET",
+            params={
                 "Vid": vid,
+                "TemplateId": self.config.workflow_template_id,
             },
-            "Operation": {
-                "Type": "Task",
-                "Task": {
-                    "Type": "Erase",
-                    "Erase": {
-                        "Mode": "Auto",
-                        "Auto": {
-                            "Type": "Subtitle",
-                        },
-                        "WithAudio": True,
-                        "AudioProcess": {
-                            "VoiceSeparation": True,
-                            "Denoise": True,
-                            "KeepVocalOnly": True,
-                        },
-                    },
-                },
-            },
-        }
-        data = self._call_json("StartExecution", method="POST", body=execution_body)
+        )
         run_id = data.get("Result", {}).get("RunId")
         if not run_id:
-            raise VodClientError(f"StartExecution 未返回 RunId: {data}")
-        return run_id
+            raise VodClientError(f"StartWorkflow 未返回 RunId: {data}")
+        return str(run_id)
 
-    def wait_for_workflow(self, run_id: str) -> ExecutionResult:
-        """Poll VOD workflow execution until it succeeds, fails, or times out."""
+    def wait_for_template_workflow(self, run_id: str, *, fallback_vid: str | None = None) -> ExecutionResult:
+        """Poll GET GetWorkflowExecution for a template workflow and resolve download URL."""
         deadline = time.monotonic() + self.config.poll_timeout
         while time.monotonic() < deadline:
-            data = self._call_json(
+            data = self._call_api(
                 "GetWorkflowExecution",
                 method="GET",
                 params={"RunId": run_id},
@@ -251,12 +273,29 @@ class VolcengineVodClient:
             if status in {"Success", "Finished", "Completed"}:
                 download_url = self._extract_output_url(result)
                 output_vid = result.get("OutputVid") or result.get("Vid")
-                if not download_url and output_vid:
-                    download_url = self.get_play_url(output_vid)
+                if not download_url:
+                    try:
+                        detail_data = self._call_api(
+                            "GetWorkflowExecutionResult",
+                            method="GET",
+                            params={"RunId": run_id},
+                        )
+                        detail_result = detail_data.get("Result", {})
+                        download_url = self._extract_output_url(detail_result)
+                        output_vid = (
+                            output_vid
+                            or detail_result.get("OutputVid")
+                            or detail_result.get("Vid")
+                        )
+                    except VodClientError:
+                        pass
+                target_vid = output_vid or fallback_vid
+                if not download_url and target_vid:
+                    download_url = self.get_play_url(str(target_vid))
                 return ExecutionResult(
                     run_id=run_id,
                     status=status,
-                    output_vid=output_vid,
+                    output_vid=str(target_vid) if target_vid else None,
                     download_url=download_url,
                     raw_result=result,
                 )
@@ -266,6 +305,191 @@ class VolcengineVodClient:
                 )
             time.sleep(self.config.poll_interval)
         raise VodClientError(f"VOD 工作流轮询超时 (RunId={run_id})")
+
+    def start_subtitle_erasure(self, vid: str) -> str:
+        """Submit a VOD 2025-01-01 StartExecution auto subtitle erasure task."""
+        payload = {
+            "Input": {"Type": "Vid", "Vid": vid},
+            "Operation": {
+                "Type": "Task",
+                "Task": {
+                    "Type": "Erase",
+                    "Erase": {
+                        "Mode": "Auto",
+                        "NewVid": True,
+                        "WithEraseInfo": True,
+                        "Auto": {"Type": "Subtitle"},
+                    },
+                },
+            },
+        }
+        data = self._call_api("StartExecution", method="JSON", body=payload)
+        run_id = data.get("Result", {}).get("RunId")
+        if not run_id:
+            raise VodClientError(f"StartExecution (Erase) 未返回 RunId: {data}")
+        return str(run_id)
+
+    def start_voice_separation(self, vid: str) -> str:
+        """Submit a VOD 2025-01-01 StartExecution voice/BGM separation task."""
+        payload = {
+            "Input": {"Type": "Vid", "Vid": vid},
+            "Operation": {
+                "Type": "Task",
+                "Task": {
+                    "Type": "AudioExtract",
+                    "AudioExtract": {"Voice": True},
+                },
+            },
+        }
+        data = self._call_api("StartExecution", method="JSON", body=payload)
+        run_id = data.get("Result", {}).get("RunId")
+        if not run_id:
+            raise VodClientError(f"StartExecution (AudioExtract) 未返回 RunId: {data}")
+        return str(run_id)
+
+    def wait_for_execution(self, run_id: str) -> dict[str, Any]:
+        """Poll VOD 2025-01-01 GetExecution until the task reaches a terminal state."""
+        deadline = time.monotonic() + self.config.poll_timeout
+        while time.monotonic() < deadline:
+            data = self._call_api(
+                "GetExecution",
+                method="GET",
+                params={"RunId": run_id},
+            )
+            result = data.get("Result", {})
+            status = result.get("Status", "")
+            if status in {"Success", "Finished", "Completed"}:
+                return result
+            if status in {"Failed", "Error", "Terminated", "Canceled"}:
+                raise VodClientError(
+                    f"VOD StartExecution 任务失败 (RunId={run_id}, Status={status}, "
+                    f"Code={result.get('Code', '')}): {result}"
+                )
+            time.sleep(self.config.poll_interval)
+        raise VodClientError(f"VOD GetExecution 轮询超时 (RunId={run_id})")
+
+    def start_video_audio_mux(self, video_vid: str, voice_vid: str) -> str:
+        """Replace the erased video's audio with the isolated vocal track in VOD cloud."""
+        payload = {
+            "Uploader": self.config.space_name,
+            "WorkflowId": COMPILE_VIDEO_AUDIO_WORKFLOW_ID,
+            "ParamObj": {
+                "space_name": self.config.space_name,
+                "video": f"vid://{video_vid}",
+                "audio": f"vid://{voice_vid}",
+                "is_audio_reserve": False,
+                "is_video_audio_sync": False,
+            },
+        }
+        data = self._call_api("AsyncVCreativeTask", method="JSON", body=payload)
+        result = data.get("Result", {})
+        base_resp = result.get("BaseResp", {})
+        status_code = base_resp.get("StatusCode", 0)
+        if status_code not in (0, None):
+            raise VodClientError(
+                f"AsyncVCreativeTask 音视频合流提交失败: [{status_code}] "
+                f"{base_resp.get('StatusMessage', '')}"
+            )
+        v_creative_id = result.get("VCreativeId")
+        if not v_creative_id:
+            raise VodClientError(f"AsyncVCreativeTask 未返回 VCreativeId: {data}")
+        return str(v_creative_id)
+
+    def wait_for_v_creative_task(self, v_creative_id: str) -> str:
+        """Poll GET GetVCreativeTaskResult and return the merged output Vid."""
+        deadline = time.monotonic() + self.config.poll_timeout
+        while time.monotonic() < deadline:
+            data = self._call_api(
+                "GetVCreativeTaskResult",
+                method="GET",
+                params={"VCreativeId": v_creative_id},
+            )
+            result = data.get("Result", {})
+            status = str(result.get("Status", "")).lower()
+            if status == "success":
+                output_json = result.get("OutputJson", {})
+                if isinstance(output_json, str):
+                    output_json = json.loads(output_json) if output_json.strip() else {}
+                out_vid = output_json.get("vid") if isinstance(output_json, dict) else None
+                if not out_vid:
+                    raise VodClientError(
+                        f"GetVCreativeTaskResult 完成但未返回成品 vid (VCreativeId={v_creative_id}): {result}"
+                    )
+                return str(out_vid)
+            if status in {"failed", "error", "failed_run", "canceled"}:
+                raise VodClientError(
+                    f"云端音视频合流任务失败 (VCreativeId={v_creative_id}, Status={status}): {result}"
+                )
+            time.sleep(self.config.poll_interval)
+        raise VodClientError(f"云端音视频合流轮询超时 (VCreativeId={v_creative_id})")
+
+    def run_cleaning_pipeline(
+        self,
+        vid: str,
+        *,
+        on_intermediate_vid: Callable[[str], None] | None = None,
+    ) -> ExecutionResult:
+        """Execute subtitle erasure + vocal isolation via template or default VOD 2025-01-01 pipeline."""
+        if self.config.workflow_template_id:
+            run_id = self.start_template_workflow(vid)
+            return self.wait_for_template_workflow(run_id, fallback_vid=vid)
+
+        intermediate_vids: list[str] = []
+
+        def _record_intermediate(candidate: str | None) -> None:
+            if candidate and candidate != vid and candidate not in intermediate_vids:
+                intermediate_vids.append(candidate)
+                if on_intermediate_vid is not None:
+                    on_intermediate_vid(candidate)
+
+        erase_run_id = self.start_subtitle_erasure(vid)
+        voice_run_id = self.start_voice_separation(vid)
+
+        erase_result = self.wait_for_execution(erase_run_id)
+        erase_task = erase_result.get("Output", {}).get("Task", {}).get("Erase", {})
+        erased_vid = erase_task.get("File", {}).get("Vid")
+        if not erased_vid:
+            raise VodClientError(
+                f"字幕擦除完成但未返回新 Vid (RunId={erase_run_id}): {erase_result}"
+            )
+        erased_vid = str(erased_vid)
+        _record_intermediate(erased_vid)
+        erase_areas = erase_task.get("Info", {}).get("Areas") or []
+
+        voice_result = self.wait_for_execution(voice_run_id)
+        audio_extract = voice_result.get("Output", {}).get("Task", {}).get("AudioExtract", {})
+        voice_vid = audio_extract.get("Voice", {}).get("Vid")
+        background_vid = audio_extract.get("Background", {}).get("Vid")
+        if background_vid:
+            _record_intermediate(str(background_vid))
+        if not voice_vid:
+            raise VodClientError(
+                f"人声分离完成但未返回人声 Vid (RunId={voice_run_id}): {voice_result}"
+            )
+        voice_vid = str(voice_vid)
+        _record_intermediate(voice_vid)
+
+        mux_task_id = self.start_video_audio_mux(erased_vid, voice_vid)
+        final_vid = self.wait_for_v_creative_task(mux_task_id)
+        download_url = self.get_play_url(final_vid)
+
+        return ExecutionResult(
+            run_id=f"{erase_run_id}+{voice_run_id}+{mux_task_id}",
+            status="Success",
+            output_vid=final_vid,
+            download_url=download_url,
+            erase_run_id=erase_run_id,
+            voice_run_id=voice_run_id,
+            mux_task_id=mux_task_id,
+            intermediate_vids=intermediate_vids,
+            erase_areas=erase_areas if isinstance(erase_areas, list) else [],
+            raw_result={
+                "erase": erase_result,
+                "voice_separation": voice_result,
+                "mux_task_id": mux_task_id,
+                "final_vid": final_vid,
+            },
+        )
 
     def _extract_output_url(self, result: dict[str, Any]) -> str | None:
         for key in ("OutputUrl", "DownloadUrl", "MainPlayUrl"):
@@ -281,10 +505,10 @@ class VolcengineVodClient:
 
     def get_play_url(self, vid: str) -> str:
         """Resolve a downloadable playback URL for a processed Vid."""
-        data = self._call_json(
+        data = self._call_api(
             "GetPlayInfo",
             method="GET",
-            params={"Vid": vid},
+            params={"Vid": vid, "Ssl": "1", "NeedOriginal": "1"},
         )
         play_list = data.get("Result", {}).get("PlayInfoList", [])
         if not play_list or not play_list[0].get("MainPlayUrl"):
@@ -302,10 +526,17 @@ class VolcengineVodClient:
                 fh.write(chunk)
         return destination
 
-    def delete_media(self, vid: str) -> None:
-        """Delete temporary uploaded source media from VOD to save storage cost."""
-        self._call_json(
+    def delete_media(self, vids: str | Sequence[str]) -> None:
+        """Delete temporary uploaded/intermediate media from VOD to save storage cost."""
+        if isinstance(vids, str):
+            vid_list = [vids] if vids else []
+        else:
+            vid_list = [v for v in vids if v]
+        unique_vids = list(dict.fromkeys(vid_list))
+        if not unique_vids:
+            return
+        self._call_api(
             "DeleteMedia",
             method="GET",
-            params={"Vids": vid},
+            params={"Vids": ",".join(unique_vids)},
         )
