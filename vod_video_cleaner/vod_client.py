@@ -14,6 +14,12 @@ from .config import VodConfig
 
 COMPILE_VIDEO_AUDIO_WORKFLOW_ID = "loki://167984726"
 
+# Directly downloadable single-file video containers (excludes audio-only & HLS/DASH manifests)
+DIRECT_DOWNLOAD_VIDEO_FORMATS: frozenset[str] = frozenset(
+    {"mp4", "mov", "mkv", "flv", "ts", "webm", "avi", "m4v"}
+)
+PLAYLIST_EXTENSIONS: frozenset[str] = frozenset({".m3u8", ".mpd"})
+
 # Newer VOD 2025-01-01 actions are not yet bundled in volcengine.vod.VodServiceConfig.get_api_info()
 # (as of volcengine 1.0.231). Following Volcengine's official mcp_server_vod implementation, we
 # register them onto VodService.api_info when initializing the service.
@@ -105,6 +111,41 @@ def _classify_workflow_status(status: Any) -> tuple[str, str]:
     if raw in {"Success", "Finished", "Completed"}:
         return "success", raw
     return "running", raw
+
+
+def _is_direct_video_artifact(
+    item: dict[str, Any],
+    *,
+    require_explicit_video_type: bool = False,
+    allow_unspecified_format: bool = False,
+    url: str | None = None,
+) -> bool:
+    """Return True iff `item` represents an unencrypted, directly downloadable single-file video."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("Encrypt") is True:
+        return False
+
+    file_type = str(item.get("FileType") or "").strip().lower()
+    if require_explicit_video_type:
+        if file_type != "video":
+            return False
+    elif file_type and file_type != "video":
+        return False
+
+    candidate_url = url or str(item.get("MainPlayUrl") or item.get("StoreUri") or "").strip()
+    url_suffix = Path(urlparse(candidate_url).path).suffix.lower() if candidate_url else ""
+    if url_suffix in PLAYLIST_EXTENSIONS:
+        return False
+
+    fmt = str(item.get("Format") or "").strip().lower()
+    if fmt:
+        return fmt in DIRECT_DOWNLOAD_VIDEO_FORMATS
+
+    if url_suffix.startswith("."):
+        return url_suffix[1:] in DIRECT_DOWNLOAD_VIDEO_FORMATS
+
+    return allow_unspecified_format
 
 
 class VolcengineVodClient:
@@ -386,12 +427,16 @@ class VolcengineVodClient:
                 raw_result={"execution": exec_result, "result": detail_result},
             )
 
-        # 3. TranscodeInfos[].FileId matched against GetPlayInfo (NeedOriginal="0")
+        # 3. TranscodeInfos[].FileId filtered to direct single-file videos, matched against GetPlayInfo
         transcode_infos = detail_result.get("TranscodeInfos") or []
         file_ids = [
             str(item["FileId"]).strip()
             for item in transcode_infos
-            if isinstance(item, dict) and str(item.get("FileId") or "").strip()
+            if isinstance(item, dict)
+            and str(item.get("FileId") or "").strip()
+            and _is_direct_video_artifact(
+                item, require_explicit_video_type=False, allow_unspecified_format=True
+            )
         ]
         result_vid = str(
             detail_result.get("Vid") or exec_result.get("Vid") or source_vid or ""
@@ -407,10 +452,16 @@ class VolcengineVodClient:
                 raw_result={"execution": exec_result, "result": detail_result},
             )
 
+        if transcode_infos and not file_ids:
+            raise VodClientError(
+                f"VOD 模板工作流已完成 (RunId={run_id}, Status={status})，但 TranscodeInfos 中"
+                f"不包含可直接下载的单文件视频产物（仅支持未加密单文件视频如 mp4，不支持纯音频或 HLS/DASH 清单）。"
+            )
+
         raise VodClientError(
             f"VOD 模板工作流已完成 (RunId={run_id}, Status={status})，但未在 "
             f"GetWorkflowExecutionResult 中找到可确认的处理产物（缺少 OutputUrl、"
-            f"新 OutputVid 或 TranscodeInfos[].FileId）；为避免误将原片当作已处理成品，已中止下载。"
+            f"新 OutputVid 或可直下视频的 TranscodeInfos[].FileId）；为避免误将原片当作已处理成品，已中止下载。"
         )
 
     def start_subtitle_erasure(self, vid: str) -> str:
@@ -644,7 +695,10 @@ class VolcengineVodClient:
         return str(play_list[0]["MainPlayUrl"])
 
     def get_play_url_by_file_ids(self, vid: str, expected_file_ids: Sequence[str]) -> tuple[str, str]:
-        """Resolve a processed transcode URL matching one of `expected_file_ids` (never original source)."""
+        """Resolve a directly downloadable single-file video URL matching `expected_file_ids`.
+
+        Rejects audio-only streams, encrypted streams, and playlist formats (HLS/DASH).
+        """
         expected_set = {str(fid).strip() for fid in expected_file_ids if str(fid).strip()}
         data = self._call_api(
             "GetPlayInfo",
@@ -652,6 +706,7 @@ class VolcengineVodClient:
             params={
                 "Vid": vid,
                 "Ssl": "1",
+                "FileType": "video",
                 "NeedOriginal": "0",
                 "GetAll": "true",
             },
@@ -662,11 +717,18 @@ class VolcengineVodClient:
                 continue
             file_id = str(item.get("FileId") or "").strip()
             play_url = str(item.get("MainPlayUrl") or "").strip()
-            if file_id in expected_set and play_url:
+            if (
+                file_id in expected_set
+                and play_url
+                and _is_direct_video_artifact(
+                    item, require_explicit_video_type=True, url=play_url
+                )
+            ):
                 return file_id, play_url
         raise VodClientError(
-            f"在 GetPlayInfo 结果中未找到与工作流产物 FileId ({sorted(expected_set)}) 匹配的下载地址 "
-            f"(Vid={vid})；为避免误下载原片，已中止。"
+            f"在 GetPlayInfo 结果中未找到与工作流产物 FileId ({sorted(expected_set)}) 匹配的"
+            f"可直接下载单文件视频地址 (Vid={vid}，要求 FileType=video 且封装格式为单文件视频如 mp4，"
+            f"不支持纯音频或 HLS/DASH 清单)；已中止下载。"
         )
 
     def download_file(self, url: str, destination: Path) -> Path:
@@ -695,12 +757,15 @@ class VolcengineVodClient:
             params={"Vids": ",".join(unique_vids)},
         )
 
-    def delete_media_tos_files(self, file_names: Sequence[str]) -> None:
-        """Delete FileName-only intermediate TOS artifacts via form POST DeleteMediaTosFile."""
+    def delete_media_tos_files(self, file_names: Sequence[str]) -> tuple[list[str], list[str]]:
+        """Delete FileName-only intermediate TOS artifacts via form POST DeleteMediaTosFile.
+
+        Returns `(deleted_file_names, failed_file_names)` parsed from `Result.FailedFileNames`.
+        """
         unique_files = list(dict.fromkeys(f for f in file_names if f))
         if not unique_files:
-            return
-        self._call_api(
+            return [], []
+        data = self._call_api(
             "DeleteMediaTosFile",
             method="FORM",
             form={
@@ -708,3 +773,8 @@ class VolcengineVodClient:
                 "FileNames": json.dumps(unique_files),
             },
         )
+        raw_failed = data.get("Result", {}).get("FailedFileNames") or []
+        failed_files = [str(f) for f in raw_failed if str(f)]
+        failed_set = set(failed_files)
+        deleted_files = [f for f in unique_files if f not in failed_set]
+        return deleted_files, failed_files

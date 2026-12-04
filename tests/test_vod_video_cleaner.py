@@ -207,9 +207,26 @@ class TestVodClientContracts(unittest.TestCase):
                         "Status": "0",
                         "TranscodeInfos": [
                             {
+                                "FileId": "file_audio_mp3",
+                                "FileType": "audio",
+                                "Format": "MP3",
+                                "Encrypt": False,
+                                "StoreUri": "tos-cn-v/audio.mp3",
+                            },
+                            {
+                                "FileId": "file_video_hls",
+                                "FileType": "video",
+                                "Format": "HLS",
+                                "Encrypt": False,
+                                "StoreUri": "tos-cn-v/index.m3u8",
+                            },
+                            {
                                 "FileId": "file_cleaned_1",
+                                "FileType": "video",
+                                "Format": "MP4",
+                                "Encrypt": False,
                                 "StoreUri": "tos-cn-v/cleaned_out.mp4",
-                            }
+                            },
                         ],
                     },
                 },
@@ -219,10 +236,14 @@ class TestVodClientContracts(unittest.TestCase):
                         "PlayInfoList": [
                             {
                                 "FileId": "file_other_stream",
+                                "FileType": "video",
+                                "Format": "mp4",
                                 "MainPlayUrl": "https://play.example/other.mp4",
                             },
                             {
                                 "FileId": "file_cleaned_1",
+                                "FileType": "video",
+                                "Format": "mp4",
                                 "MainPlayUrl": "https://play.example/tpl_cleaned.mp4",
                             },
                         ]
@@ -246,9 +267,85 @@ class TestVodClientContracts(unittest.TestCase):
             fake_service.calls[0][2],
             {"Vid": "vid_src_1", "TemplateId": "tpl_999"},
         )
-        # Verify GetPlayInfo requested NeedOriginal="0"
+        # Verify GetPlayInfo requested FileType="video" and NeedOriginal="0"
         play_call = [c for c in fake_service.calls if c[1] == "GetPlayInfo"][0]
+        self.assertEqual(play_call[2]["FileType"], "video")
         self.assertEqual(play_call[2]["NeedOriginal"], "0")
+
+    def test_template_workflow_rejects_audio_only_and_hls_playlist_outputs(self) -> None:
+        """Template workflow must reject audio-only (MP3) and HLS (.m3u8) outputs."""
+        # Case 1: Only MP3 audio in TranscodeInfos (and even if Format omitted in TranscodeInfos, rejected in PlayInfo)
+        mp3_service = StrictFakeVodService(
+            {
+                "StartWorkflow": {"ResponseMetadata": {}, "Result": {"RunId": "wf_mp3"}},
+                "GetWorkflowExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "wf_mp3", "Vid": "vid_src_1", "Status": "0"},
+                },
+                "GetWorkflowExecutionResult": {
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "Vid": "vid_src_1",
+                        "RunId": "wf_mp3",
+                        "Status": "0",
+                        "TranscodeInfos": [
+                            {
+                                "FileId": "file_mp3_only",
+                                "FileType": "audio",
+                                "Format": "MP3",
+                                "StoreUri": "tos-cn-v/only.mp3",
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+        client = VolcengineVodClient(self._make_config(template_id="tpl_audio"))
+        client._service = mp3_service
+        with self.assertRaises(VodClientError):
+            client.run_cleaning_pipeline("vid_src_1")
+
+        # Case 2: Only HLS playlist in PlayInfoList (even if TranscodeInfos only listed mp4-like StoreUri)
+        hls_service = StrictFakeVodService(
+            {
+                "StartWorkflow": {"ResponseMetadata": {}, "Result": {"RunId": "wf_hls"}},
+                "GetWorkflowExecution": {
+                    "ResponseMetadata": {},
+                    "Result": {"RunId": "wf_hls", "Vid": "vid_src_1", "Status": "0"},
+                },
+                "GetWorkflowExecutionResult": {
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "Vid": "vid_src_1",
+                        "RunId": "wf_hls",
+                        "Status": "0",
+                        "TranscodeInfos": [
+                            {
+                                "FileId": "file_hls_only",
+                                "FileType": "video",
+                                "Format": "MP4",
+                            }
+                        ],
+                    },
+                },
+                "GetPlayInfo": {
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "PlayInfoList": [
+                            {
+                                "FileId": "file_hls_only",
+                                "FileType": "video",
+                                "Format": "hls",
+                                "MainPlayUrl": "https://play.example/stream/index.m3u8",
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        client._service = hls_service
+        with self.assertRaises(VodClientError):
+            client.run_cleaning_pipeline("vid_src_1")
 
     def test_template_workflow_numeric_failure_and_no_source_fallback(self) -> None:
         """Numeric error codes (1000-2999) fail immediately; missing artifact never downloads source."""
@@ -492,6 +589,7 @@ class TestPipeline(unittest.TestCase):
 
             mock_client = MagicMock()
             mock_client.upload_video.side_effect = ["vid_a", "vid_b"]
+            mock_client.delete_media_tos_files.side_effect = lambda files: (list(files), [])
             mock_client.run_cleaning_pipeline.side_effect = [
                 ExecutionResult(
                     run_id="run_a",
@@ -547,9 +645,62 @@ class TestPipeline(unittest.TestCase):
             saved = json.loads(report_file.read_text(encoding="utf-8"))
             self.assertEqual(len(saved), 2)
 
+    def test_partial_tos_cleanup_failure_marks_cleaned_remote_false(self) -> None:
+        """DeleteMediaTosFile Result.FailedFileNames marks cleaned_remote=False while keeping job success."""
+        fake_service = StrictFakeVodService(
+            {
+                "DeleteMedia": {"ResponseMetadata": {}, "Result": {}},
+                "DeleteMediaTosFile": {
+                    "ResponseMetadata": {},
+                    "Result": {"FailedFileNames": ["speech.aac"]},
+                },
+            }
+        )
+        cfg = VodConfig(
+            access_key="ak",
+            secret_key="sk",
+            space_name="demo-space",
+            poll_interval=0,
+            poll_timeout=30,
+        )
+        client = VolcengineVodClient(cfg)
+        client._service = fake_service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "clip_cleaned.mp4"
+            with patch.object(client, "upload_video", return_value="vid_src_1"), patch.object(
+                client,
+                "run_cleaning_pipeline",
+                return_value=ExecutionResult(
+                    run_id="r1",
+                    status="Success",
+                    output_vid="vid_final_1",
+                    download_url="https://dl/final.mp4",
+                    intermediate_vids=["vid_erased_1"],
+                    intermediate_file_names=["speech.aac", "background.aac"],
+                ),
+            ), patch.object(
+                client,
+                "download_file",
+                side_effect=lambda _u, dst: (dst.write_bytes(b"ok"), dst)[1],
+            ):
+                report = process_single_video(
+                    client,
+                    "/tmp/clip.mp4",
+                    out_path,
+                    cleanup_remote=True,
+                )
+
+        self.assertEqual(report.status, "success")
+        self.assertFalse(report.cleaned_remote)
+        self.assertEqual(report.cleaned_vids, ["vid_src_1", "vid_erased_1"])
+        self.assertEqual(report.cleaned_file_names, ["background.aac"])
+        self.assertEqual(report.failed_cleanup_file_names, ["speech.aac"])
+
     def test_cleanup_still_runs_when_processing_fails_after_upload(self) -> None:
         mock_client = MagicMock()
         mock_client.upload_video.return_value = "vid_leaked_source"
+        mock_client.delete_media_tos_files.side_effect = lambda files: (list(files), [])
 
         def fail_midway(
             _vid: str,

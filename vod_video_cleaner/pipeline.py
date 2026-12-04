@@ -24,6 +24,7 @@ class VideoJobReport:
     cleaned_remote: bool = False
     cleaned_vids: list[str] = field(default_factory=list)
     cleaned_file_names: list[str] = field(default_factory=list)
+    failed_cleanup_file_names: list[str] = field(default_factory=list)
     erase_area_count: int = 0
     elapsed_seconds: float = 0.0
     error: str | None = None
@@ -114,6 +115,7 @@ def process_single_video(
     cleaned_remote = False
     cleaned_vids: list[str] = []
     cleaned_file_names: list[str] = []
+    failed_cleanup_file_names: list[str] = []
     saved_path: Path | None = None
     error_message: str | None = None
 
@@ -160,9 +162,13 @@ def process_single_video(
                     vids_ok = False
             if temp_file_names:
                 try:
-                    client.delete_media_tos_files(temp_file_names)
-                    cleaned_file_names = list(temp_file_names)
+                    deleted_files, failed_files = client.delete_media_tos_files(temp_file_names)
+                    cleaned_file_names = list(deleted_files)
+                    failed_cleanup_file_names = list(failed_files)
+                    if failed_cleanup_file_names:
+                        files_ok = False
                 except Exception:
+                    failed_cleanup_file_names = list(temp_file_names)
                     files_ok = False
             cleaned_remote = vids_ok and files_ok
 
@@ -178,6 +184,7 @@ def process_single_video(
             cleaned_remote=cleaned_remote,
             cleaned_vids=cleaned_vids,
             cleaned_file_names=cleaned_file_names,
+            failed_cleanup_file_names=failed_cleanup_file_names,
             erase_area_count=erase_area_count,
             elapsed_seconds=elapsed,
         )
@@ -192,6 +199,7 @@ def process_single_video(
         cleaned_remote=cleaned_remote,
         cleaned_vids=cleaned_vids,
         cleaned_file_names=cleaned_file_names,
+        failed_cleanup_file_names=failed_cleanup_file_names,
         erase_area_count=erase_area_count,
         elapsed_seconds=elapsed,
         error=error_message or "未知错误",
