@@ -1,0 +1,17 @@
+{
+  "snapshot_name": "volcengine-core-skills",
+  "version": "1.9.0",
+  "source_repository": "https://github.com/volcengine/volcengine-agent-toolkit",
+  "source_commit": "a338a1ecb9008b69411281f0d1705d3326abe2b6",
+  "snapshot_created_at": "2026-12-03T20:09:00-08:00",
+  "target_agent": "Antigravity",
+  "compatibility_notes": "Removed nested metadata.openclaw YAML blocks from 5 core SKILL.md frontmatters so Antigravity save_skill (which requires flat string metadata values) can import them directly. All skill instructions and bundled resources are preserved verbatim.",
+  "skills": [
+    "volcengine-billing-and-cost-management",
+    "volcengine-cli",
+    "volcengine-feedback",
+    "volcengine-find-skills",
+    "volcengine-knowledge-search",
+    "volcengine-troubleshooting"
+  ]
+}
